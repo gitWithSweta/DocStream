@@ -1,0 +1,18 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: docs-clone-backend
+  datasource:
+    url: ${SPRING_DATASOURCE_URL:jdbc:postgresql://localhost:5432/docs}
+    username: ${SPRING_DATASOURCE_USERNAME:postgres}
+    password: ${SPRING_DATASOURCE_PASSWORD:postgres}
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+
+app:
+  dev-user-id: ${DEV_USER_ID:00000000-0000-4000-8000-000000000001}
+  jwt-secret: ${JWT_SECRET:replace-this-dev-secret-with-a-long-random-string}
+  jwt-exp-seconds: ${JWT_EXP_SECONDS:86400}

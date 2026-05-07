@@ -1,0 +1,125 @@
+% Production-scale collaborative editor architecture (reference design)
+% Compile: pdflatex PRODUCTION_SCALE_ARCHITECTURE.tex
+\documentclass[11pt]{article}
+
+\usepackage[a4paper, margin=0.8in]{geometry}
+\usepackage{titlesec}
+\usepackage{enumitem}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{adjustbox}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,fit,backgrounds,calc}
+
+\titleformat{\section}{\large\bfseries}{\thesection}{1em}{}
+\titleformat{\subsection}{\normalsize\bfseries}{\thesubsection}{1em}{}
+
+\title{Production-Scale Architecture --- Collaborative Editor\\
+\large Yjs, Sections, Redis, Kafka (Reference)}
+\author{SDE-2 System Design Notes}
+\date{\today}
+
+\newcommand{\lbl}[1]{\footnotesize\textsf{#1}}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent
+Reference architecture for scaling a Google Docs--style editor beyond a single \texttt{Y.Doc} per document: section sharding, lazy load, Redis for hot paths, Kafka for durable async work.
+\end{abstract}
+
+\section{Diagram: baseline (monolithic room)}
+
+\begin{figure}[htbp]
+\centering
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[
+  node distance=6mm,
+  box/.style={draw, rounded corners=2pt, minimum height=0.85cm, align=center, font=\small\sffamily, inner sep=5pt},
+  arr/.style={-{Latex[length=2mm]}, thick},
+]
+\node[box, fill=gray!10] (c) {Clients (N)};
+\node[box, fill=blue!8, below=1cm of c] (ws) {Collab server\\\lbl{1 room = 1 docId}};
+\node[box, fill=orange!10, below=0.9cm of ws] (pg) {PostgreSQL\\\lbl{\texttt{yjs\_*} single blob growth}};
+\draw[arr] (c) -- node[right, font=\scriptsize] {WS + full sync} (ws);
+\draw[arr] (ws) -- (pg);
+\end{tikzpicture}
+\end{adjustbox}
+\caption{Baseline: one WebSocket room and one persisted Yjs state per logical document.}
+\label{fig:baseline}
+\end{figure}
+
+\section{Diagram: production-scale topology}
+
+\begin{figure}[htbp]
+\centering
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[
+  node distance=7mm and 8mm,
+  box/.style={draw, rounded corners=2pt, minimum width=2.4cm, minimum height=0.75cm, align=center, font=\scriptsize\sffamily},
+  svc/.style={box, fill=blue!6},
+  infra/.style={box, fill=red!6},
+  data/.style={box, fill=orange!8},
+  arr/.style={-{Latex[length=1.8mm]}, semithick},
+  lab/.style={font=\tiny\sffamily, inner sep=1pt},
+]
+
+% Row 1: clients
+\node[box, fill=gray!12, minimum width=5cm] (clients) {Browser clients\\\lbl{TipTap + Yjs (per visible section)}};
+
+% Row 2: collab tier (stateful)
+\node[svc, below=0.9cm of clients, xshift=-3.2cm] (collab1) {Collab node 1};
+\node[svc, right=0.35cm of collab1] (collab2) {Collab node 2};
+\node[infra, right=0.35cm of collab2] (redis) {Redis\\\lbl{presence, pub/sub,\\room routing cache}};
+\coordinate (midcollab) at ($(collab1)!0.5!(collab2)$);
+
+% Row 3: async + DB
+\node[infra, below=1cm of collab1, xshift=-0.2cm] (kafka) {Kafka\\\lbl{edit events,\\snapshots, search index}};
+\node[data, right=0.5cm of kafka] (pg) {PostgreSQL\\\lbl{sections, snapshots}};
+\node[data, right=0.5cm of pg] (s3) {Object store\\\lbl{optional cold\\snapshots}};
+
+% Edges
+\draw[arr] (clients.south west) -- ++(0,-0.25) -| node[pos=0.2, above, lab, sloped] {WSS /section} (collab1.north);
+\draw[arr] (clients.south east) -- ++(0,-0.25) -| (collab2.north);
+\draw[arr] (collab1.east) -- node[above, lab] {subscribe} (redis.west);
+\draw[arr] (collab2.west) -- (redis.east);
+\draw[arr] (collab1.south) -- ++(0,-0.2) -| (kafka.north);
+\draw[arr] (kafka.east) -- node[above, lab] {async} (pg.west);
+\draw[arr, dashed] (kafka.south east) -- ++(0.3,-0.15) -| (s3.north west);
+
+\node[draw, dashed, rounded corners, inner sep=6pt, fit=(collab1)(collab2)(redis), label=above:\footnotesize Stateful realtime tier] {};
+
+\end{tikzpicture}
+\end{adjustbox}
+\caption{Production-style split: horizontal collab nodes, Redis for cross-node presence/coordination, Kafka for durable events and downstream workers; Postgres (and optional object storage) for truth.}
+\label{fig:prod}
+\end{figure}
+
+\section{Diagram: section-scoped room (logical)}
+
+\begin{figure}[htbp]
+\centering
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[
+  node distance=5mm,
+  box/.style={draw, rounded corners, minimum width=2.8cm, minimum height=1.1cm, align=center, font=\small\sffamily},
+  arr/.style={-{Latex[length=2mm]}, thick},
+]
+\node[box, fill=green!8] (d) {\textbf{Document}\\\scriptsize id + metadata};
+\node[box, fill=yellow!15, below=0.6cm of d, xshift=-3.3cm] (s1) {Section A\\\lbl{\texttt{Y.Doc} room A}};
+\node[box, fill=yellow!15, below=0.6cm of d] (s2) {Section B\\\lbl{\texttt{Y.Doc} room B}};
+\node[box, fill=yellow!15, below=0.6cm of d, xshift=3.3cm] (s3) {Section C\\\lbl{\texttt{Y.Doc} room C}};
+\draw[arr] (d) -- (s1);
+\draw[arr] (d) -- (s2);
+\draw[arr] (d) -- (s3);
+\end{tikzpicture}
+\end{adjustbox}
+\caption{Logical model: one UI document, many CRDT units (sections), each with its own sync and persistence boundary.}
+\label{fig:sections}
+\end{figure}
+
+\vspace{1em}
+\noindent\textit{Compile:} \texttt{pdflatex PRODUCTION\_SCALE\_ARCHITECTURE.tex}
+
+\end{document}

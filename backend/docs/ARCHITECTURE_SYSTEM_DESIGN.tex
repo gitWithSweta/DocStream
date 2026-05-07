@@ -1,0 +1,211 @@
+% System architecture & design diagrams (GoogleClone)
+% Compile: pdflatex ARCHITECTURE_SYSTEM_DESIGN.tex
+% Requires: TikZ (usually bundled with TeX Live / MacTeX)
+\documentclass[11pt]{article}
+
+\usepackage[a4paper, margin=0.85in]{geometry}
+\usepackage{titlesec}
+\usepackage{enumitem}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage{adjustbox}
+
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,fit,backgrounds,calc}
+
+\titleformat{\section}{\large\bfseries}{\thesection}{1em}{}
+\titleformat{\subsection}{\normalsize\bfseries}{\thesubsection}{1em}{}
+
+\title{System Design --- Architecture Diagrams\\
+\large Collaborative Document Platform (GoogleClone)}
+\author{Engineering}
+\date{\today}
+
+\newcommand{\lbl}[1]{\footnotesize\textsf{#1}}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+\noindent
+This note captures the \textbf{logical architecture} of the repository: browser SPA, Spring REST API, Node collab server (Yjs over WebSocket), and PostgreSQL. Diagrams are \textbf{TikZ}; compile with \texttt{pdflatex}.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+\section{High-level deployment (logical)}
+
+Figure~\ref{fig:deploy} shows major processes and the shared database. The frontend may be served by Vite (dev) or static files behind nginx (prod); HTTP \texttt{/v1} is proxied to Spring. Collaboration uses a \textbf{separate} WebSocket service on port \texttt{1234} (or same-origin \texttt{/collab-ws} in dev).
+
+\begin{figure}[htbp]
+\centering
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[
+  node distance=8mm and 10mm,
+  box/.style={draw, rounded corners=2pt, minimum width=2.6cm, minimum height=0.9cm, align=center, font=\small\sffamily},
+  svc/.style={box, fill=blue!8, draw=blue!40!black},
+  data/.style={box, fill=orange!10, draw=orange!60!black},
+  client/.style={box, fill=gray!12, draw=gray!60!black},
+  arr/.style={-{Latex[length=2mm]}, thick},
+  lab/.style={font=\scriptsize\sffamily, fill=white, inner sep=1pt},
+]
+
+\node[client] (browser) {Web browser\\\lbl{React + TipTap + Yjs}};
+\node[svc, right=2.8cm of browser] (fe) {Static SPA\\\lbl{Vite / nginx}};
+\node[svc, below=1.1cm of fe, xshift=-1.2cm] (api) {Spring Boot\\\lbl{REST :8080}};
+\node[svc, right=1.4cm of api] (collab) {Collab server\\\lbl{WS :1234}};
+\node[data, below=1.2cm of api, xshift=1.4cm] (pg) {PostgreSQL\\\lbl{:5432}};
+
+\draw[arr] (browser) -- node[above, lab] {HTTPS} (fe);
+\draw[arr] (fe.south west) |- node[pos=0.15, left, lab] {HTTP \texttt{/v1}} (api.west);
+\draw[arr] (browser.south) |- node[pos=0.35, below, lab, sloped] {WSS \texttt{/\{docId\}/\{sectionId\}}} (collab.north west);
+\draw[arr] (api) -- node[left, lab] {JDBC} (pg);
+\draw[arr] (collab) -- node[right, lab] {node-pg} (pg);
+
+\end{tikzpicture}
+\end{adjustbox}
+\caption{Logical deployment: one Postgres; REST and collab are separate processes.}
+\label{fig:deploy}
+\end{figure}
+
+\section{Data ownership (system boundaries)}
+
+\begin{itemize}[noitemsep]
+  \item \textbf{Spring:} users, documents metadata, members, share links; \textbf{section list} CRUD (\texttt{document\_sections} rows without loading BYTEA bodies over REST for editor sync).
+  \item \textbf{Collab server:} authoritative \textbf{real-time} Yjs state per \textbf{room} \texttt{docId/sectionId}; persists append-only \texttt{yjs\_section\_updates} and snapshot \texttt{document\_sections.snapshot} on room idle.
+  \item \textbf{Browser:} ephemeral editor state + one \texttt{Y.Doc} per \textbf{mounted} section; binary sync via \texttt{y-websocket}.
+\end{itemize}
+
+\section{Collaboration room and persistence}
+
+Figure~\ref{fig:yjs-room} summarizes the section-scoped collaboration path (post--Flyway V4).
+
+\begin{figure}[htbp]
+\centering
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[
+  node distance=6mm,
+  box/.style={draw, rounded corners=2pt, minimum height=0.75cm, align=center, font=\small\sffamily, inner sep=4pt},
+  arr/.style={-{Latex[length=2mm]}, thick},
+]
+
+\node[box, fill=green!10] (c1) {Client A\\\lbl{\texttt{Y.Doc} + WS}};
+\node[box, fill=green!10, right=2.2cm of c1] (c2) {Client B\\\lbl{\texttt{Y.Doc} + WS}};
+\coordinate (midclients) at ($(c1)!0.5!(c2)$);
+\node[box, fill=blue!8, below=1.5cm of midclients] (room) {Room \texttt{docId/sectionId}\\\lbl{single shared \texttt{Y.Doc} in memory}};
+\node[box, fill=orange!10, below=1cm of room] (db) {PostgreSQL\\\lbl{\texttt{document\_sections} + \texttt{yjs\_section\_updates}}};
+
+\draw[arr] (c1) -- node[left, font=\scriptsize] {updates} (room);
+\draw[arr] (c2) -- node[right, font=\scriptsize] {updates} (room);
+\draw[arr, dashed] (room) -- node[right, font=\scriptsize] {debounced flush / snapshot} (db);
+
+\end{tikzpicture}
+\end{adjustbox}
+\caption{Many clients join the same room; server merges Yjs updates and persists to section-scoped tables.}
+\label{fig:yjs-room}
+\end{figure}
+
+\section{REST vs WebSocket (control plane vs data plane)}
+
+\begin{figure}[htbp]
+\centering
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[
+  font=\small\sffamily,
+  col/.style={draw, rounded corners, minimum width=3.4cm, minimum height=3.2cm, align=left, anchor=north west},
+]
+
+\node[col, fill=blue!6] (rest) at (0,0) {\textbf{Control plane (HTTP)}\\[0.4em]
+  \texttt{GET /v1/documents}\\[-0.15em]
+  \texttt{POST /v1/documents}\\[-0.15em]
+  \texttt{GET /v1/documents/\{id\}}\\[-0.15em]
+  \texttt{GET .../sections}\\[-0.15em]
+  \texttt{POST .../sections}\\[-0.15em]
+  \texttt{POST .../share-links}\\[0.3em]
+  \scriptsize JWT or \texttt{/v1/shared/}
+};
+
+\node[col, fill=green!6] (ws) at (4.5,0) {\textbf{Data plane (WS)}\\[0.4em]
+  \texttt{ws://.../\{docId\}/\{sectionId\}}\\[-0.15em]
+  \texttt{?token=JWT|share}\\[-0.15em]
+  \texttt{\&share=...}\\[0.4em]
+  \scriptsize Yjs binary sync\\
+  \scriptsize Awareness (cursors)
+};
+
+\draw[-{Latex}, thick] ($(rest.east)+(0.2,0)$) -- node[above, font=\scriptsize]{metadata / section ids} ($(ws.west)+(-0.2,0)$);
+
+\end{tikzpicture}
+\end{adjustbox}
+\caption{HTTP carries auth, document metadata, and section \textbf{identifiers}; rich-text body bytes flow only over WebSocket.}
+\label{fig:planes}
+\end{figure}
+
+\section{PostgreSQL: document body (ER-style)}
+
+Figure~\ref{fig:er} is a simplified entity view for the \textbf{sharded body} model (V4).
+
+\begin{figure}[htbp]
+\centering
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[
+  entity/.style={draw, rectangle split, rectangle split parts=2,
+    rounded corners, minimum width=3.2cm, font=\small\sffamily, inner sep=3pt},
+  pk/.style={font=\scriptsize\itshape},
+  arr/.style={-{Latex[length=2mm]}, thick},
+]
+
+\node[entity, fill=blue!5] (doc) {
+\textbf{documents}
+\nodepart{second}
+\scriptsize PK \texttt{id}\\
+\scriptsize \texttt{owner\_id}, \texttt{title}, \ldots
+};
+
+\node[entity, fill=orange!8, below=1.2cm of doc, xshift=-2.2cm] (sec) {
+\textbf{document\_sections}
+\nodepart{second}
+\scriptsize PK \texttt{id}\\
+\scriptsize FK \texttt{doc\_id} $\rightarrow$ \texttt{documents}\\
+\scriptsize \texttt{ordinal}, \texttt{title}\\
+\scriptsize \texttt{snapshot} BYTEA, \texttt{section\_version}
+};
+
+\node[entity, fill=orange!8, below=1.2cm of doc, xshift=2.2cm] (upd) {
+\textbf{yjs\_section\_updates}
+\nodepart{second}
+\scriptsize PK \texttt{id}\\
+\scriptsize FK \texttt{section\_id} $\rightarrow$ \texttt{document\_sections}\\
+\scriptsize \texttt{update\_data} BYTEA
+};
+
+\draw[arr] (doc) -- (sec);
+\draw[arr] (sec) -- (upd);
+
+\end{tikzpicture}
+\end{adjustbox}
+\caption{One document has many sections; each section stores Yjs snapshot and append-only updates.}
+\label{fig:er}
+\end{figure}
+
+\section{Invite link and collab auth (conceptual)}
+
+\begin{enumerate}[noitemsep]
+  \item User opens \texttt{/doc/\{id\}?share=\{token\}}; SPA loads metadata via \texttt{GET /v1/shared/documents/\{id\}} and section list via \texttt{GET /v1/shared/documents/\{id\}/sections?token=...}.
+  \item WebSocket connects with the same raw token (and optional \texttt{share=} when using JWT + invite).
+  \item Collab server validates token hash against \texttt{document\_share\_links}, checks \texttt{editor}/\texttt{owner} role for \textbf{editing}, and verifies \texttt{document\_sections} belongs to \texttt{doc\_id}.
+\end{enumerate}
+
+\section*{Compile notes}
+
+\begin{verbatim}
+cd backend/docs
+pdflatex ARCHITECTURE_SYSTEM_DESIGN.tex
+\end{verbatim}
+
+If \texttt{rectangle split} causes issues, install a full TeX distribution. For Overleaf, upload this file and compile with pdfLaTeX.
+
+\end{document}

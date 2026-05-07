@@ -1,0 +1,275 @@
+% Backend API ↔ PostgreSQL mapping (generated from codebase + Flyway)
+% Compile: pdflatex BACKEND_API_POSTGRES_SPEC.tex
+\documentclass[11pt]{article}
+
+\usepackage[a4paper, margin=1in]{geometry}
+\usepackage{titlesec}
+\usepackage{enumitem}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{verbatim}
+
+\titleformat{\section}{\large\bfseries}{\thesection}{1em}{}
+\titleformat{\subsection}{\normalsize\bfseries}{\thesubsection}{1em}{}
+
+\title{Backend API Specification --- PostgreSQL Semantics\\
+\large Collaborative Document Platform (GoogleClone)}
+\author{Engineering (derived from implementation)}
+\date{\today}
+
+\newcommand{\sql}[1]{\texttt{\detokenize{#1}}}
+
+\begin{document}
+
+\maketitle
+
+\tableofcontents
+\newpage
+
+\section{Scope and conventions}
+
+This document describes \textbf{what happens in PostgreSQL} when each HTTP API of the Spring Boot backend is invoked, and summarizes the separate \textbf{collaboration server} (\texttt{collab-server/server.mjs}) which also uses the same database for Yjs persistence.
+
+\subsection{Schema source of truth}
+
+Migrations under \texttt{backend/src/main/resources/db/migration/} define tables and constraints:
+\begin{itemize}[noitemsep]
+  \item \texttt{V1\_\_init.sql} --- core tables: \texttt{users}, \texttt{documents}, \texttt{document\_members}, \texttt{document\_share\_links}, \texttt{yjs\_document\_state}, \texttt{yjs\_updates}; enum \texttt{doc\_role}.
+  \item \texttt{V2\_\_share\_link\_restrictions.sql} --- \texttt{document\_share\_links.allowed\_email}.
+  \item \texttt{V3\_\_yjs\_version\_index.sql} --- index \texttt{idx\_yjs\_updates\_doc\_id\_desc} on \texttt{yjs\_updates}.
+\end{itemize}
+
+\subsection{Spring transaction model}
+
+Methods annotated with \texttt{@Transactional} run in a \textbf{single JDBC transaction} (default propagation \texttt{REQUIRED}). Methods without that annotation use \textbf{autocommit}: each \texttt{JdbcTemplate} statement is its own transaction unless the connection is already in a transaction (not the case for these code paths).
+
+\textbf{Important:} \texttt{registerOrThrow} is \emph{not} transactional as a whole: it runs \texttt{emailExists} (read) in one autocommit transaction, then \texttt{register} (write) in a separate \texttt{@Transactional} boundary. Concurrent duplicate registrations can race.
+
+\subsection{Authentication filter}
+
+\texttt{DevUserFilter} skips JWT for \texttt{GET /health}, \texttt{POST /v1/auth/login}, \texttt{POST /v1/auth/register}, and all paths under \texttt{/v1/shared/}. All other routes require \texttt{Authorization: Bearer <JWT>} with a valid \texttt{sub} user id.
+
+\section{Table constraints (relevant to APIs)}
+
+\begin{description}[style=nextline,leftmargin=0cm]
+  \item[\texttt{users}] Primary key \texttt{id} (UUID, \texttt{gen\_random\_uuid()}). Unique \texttt{email}. Optional \texttt{password\_hash}.
+  \item[\texttt{documents}] PK \texttt{id}. FK \texttt{owner\_id} $\rightarrow$ \texttt{users(id)}. Self-FK \texttt{parent\_id} $\rightarrow$ \texttt{documents(id)} (nullable). Partial index on \texttt{(owner\_id, updated\_at)} where \texttt{deleted\_at IS NULL}.
+  \item[\texttt{document\_members}] PK \texttt{(doc\_id, user\_id)}. FKs cascade on document/user delete. \texttt{role} is \texttt{doc\_role}.
+  \item[\texttt{document\_share\_links}] PK \texttt{id}. Unique \texttt{token\_hash}. FK \texttt{doc\_id}, \texttt{created\_by} $\rightarrow$ \texttt{users}. \texttt{allowed\_email} optional (V2).
+  \item[\texttt{yjs\_document\_state}] PK \texttt{doc\_id} $\rightarrow$ \texttt{documents} (cascade). \texttt{snapshot} BYTEA, \texttt{doc\_version} BIGINT.
+  \item[\texttt{yjs\_updates}] Append-only log: \texttt{id BIGSERIAL}, FK \texttt{doc\_id}, optional \texttt{user\_id} $\rightarrow$ \texttt{users}.
+\end{description}
+
+\section{HTTP APIs --- PostgreSQL behavior}
+
+Each subsection lists: \textbf{Auth}, \textbf{Reads}, \textbf{Writes}, \textbf{Order}, \textbf{Transaction}.
+
+\subsection{\texttt{GET /health}}
+
+\textbf{Auth:} none.
+
+\textbf{Reads:} \sql{SELECT 1} (connectivity check).
+
+\textbf{Writes:} none.
+
+\textbf{Order:} single statement.
+
+\textbf{Transaction:} autocommit; not wrapped in \texttt{@Transactional}.
+
+\subsection{\texttt{GET /v1/auth/me}}
+
+\textbf{Auth:} JWT required; \texttt{userId} from token.
+
+\textbf{Reads:} \sql{SELECT id, email, display_name FROM users WHERE id = ?}
+
+\textbf{Writes:} none.
+
+\textbf{Order:} (1) above.
+
+\textbf{Transaction:} autocommit. If no row: service throws unauthorized (not a SQL error).
+
+\subsection{\texttt{POST /v1/auth/register}}
+
+\textbf{Auth:} none (public).
+
+\textbf{Reads:} (1) \sql{SELECT COUNT(*)::int FROM users WHERE email = ?} (normalized lower-case email) inside \texttt{emailExists}. If count $> 0$, API returns 409 without further SQL.
+
+\textbf{Writes:} (2) \sql{INSERT INTO users (email, display_name, password_hash) VALUES (?, ?, ?) RETURNING id} (bcrypt hash). On unique violation on \texttt{email}, caught as \texttt{DuplicateKeyException} $\rightarrow$ optional empty $\rightarrow$ 400 ``Could not create account''.
+
+\textbf{Order:} (1) then (2) in separate transactions (see Scope).
+
+\textbf{Transaction:} \texttt{register} method is \texttt{@Transactional} for step (2) only.
+
+\subsection{\texttt{POST /v1/auth/login}}
+
+\textbf{Auth:} none (public).
+
+\textbf{Reads:} \sql{SELECT id, password_hash, display_name FROM users WHERE email = ? LIMIT 1}. Password verified in app (bcrypt); no DB write.
+
+\textbf{Writes:} none.
+
+\textbf{Transaction:} autocommit read.
+
+\subsection{\texttt{GET /v1/documents}}
+
+\textbf{Auth:} JWT; list scoped to \texttt{userId}.
+
+\textbf{Reads:} \sql{SELECT id, title, created_at, updated_at FROM documents WHERE owner_id = ? AND deleted_at IS NULL ORDER BY updated_at DESC}
+
+\textbf{Writes:} none.
+
+\textbf{Transaction:} autocommit. \textbf{Note:} only returns documents where JWT user is \texttt{owner\_id}; \texttt{document\_members} is not consulted.
+
+\subsection{\texttt{POST /v1/documents}}
+
+\textbf{Auth:} JWT.
+
+\textbf{Reads:} \sql{SELECT COUNT(*)::int FROM users WHERE id = ?} --- must be $> 0$ or 403.
+
+\textbf{Writes:} \sql{INSERT INTO documents (owner_id, title) VALUES (?, ?) RETURNING id, title, created_at, updated_at} (default title \texttt{Untitled} if blank).
+
+\textbf{Order:} (1) user check, (2) insert.
+
+\textbf{Transaction:} single \texttt{@Transactional} on \texttt{createOrThrow}: both statements share one transaction.
+
+\textbf{Constraints:} \texttt{owner\_id} must exist in \texttt{users}. No row inserted into \texttt{document\_members} by this API.
+
+\subsection{\texttt{GET /v1/documents/\{id\}}}
+
+\textbf{Auth:} JWT.
+
+\textbf{Reads:} (1) \sql{SELECT id, title, created_at, updated_at FROM documents WHERE id = ? AND owner_id = ? AND deleted_at IS NULL}. If empty: (2) \sql{SELECT COUNT(*)::int FROM documents WHERE id = ?} to distinguish 403 (exists, not owner) vs 404.
+
+\textbf{Writes:} none.
+
+\textbf{Transaction:} autocommit; (1) and optional (2) are separate transactions.
+
+\subsection{\texttt{GET /v1/documents/\{id\}/content-versions}}
+
+\textbf{Auth:} JWT; owner-only (same predicate as GET by id).
+
+\textbf{Reads:} (1) Same as GET document: \sql{findByIdForOwner}; on miss, \sql{exists} as above. (2) \sql{SELECT COALESCE(MAX(id), 0)::bigint FROM yjs_updates WHERE doc_id = ?}. (3) \sql{SELECT id, created_at FROM yjs_updates WHERE doc_id = ? ORDER BY id DESC LIMIT ? OFFSET ?} (limit clamped 1--200, offset $\geq 0$).
+
+\textbf{Writes:} none.
+
+\textbf{Transaction:} autocommit; multiple round-trips.
+
+\subsection{\texttt{PATCH /v1/documents/\{id\}}}
+
+\textbf{Auth:} JWT.
+
+\textbf{Reads:} none before update except implicit in UPDATE.
+
+\textbf{Writes:} Single statement \sql{UPDATE documents SET title = COALESCE(NULLIF(?, ''), title), parent_id = CASE WHEN ? THEN ? ELSE parent_id END, updated_at = now() WHERE id = ? AND owner_id = ? AND deleted_at IS NULL RETURNING ...}. Empty string title leaves title unchanged. \texttt{parent\_id} updated only when request included \texttt{parent\_id}.
+
+If no row returned: \sql{SELECT COUNT(*)::int FROM documents WHERE id = ?} for 403 vs 404.
+
+\textbf{Transaction:} \texttt{@Transactional} on \texttt{updateOrThrow} (single UPDATE in success path).
+
+\textbf{Constraints:} If \texttt{parent\_id} is set to a non-existent UUID, FK violation on \texttt{documents.parent\_id}. No cycle detection in application code.
+
+\subsection{\texttt{DELETE /v1/documents/\{id\}}}
+
+\textbf{Auth:} JWT.
+
+\textbf{Writes:} \sql{UPDATE documents SET deleted_at = now(), updated_at = now() WHERE id = ? AND owner_id = ? AND deleted_at IS NULL}. Soft delete only.
+
+If no row updated: \sql{exists} as in GET by id for error mapping.
+
+\textbf{Transaction:} \texttt{@Transactional}. \textbf{Note:} Cascading deletes on FKs apply to hard deletes; soft delete does \emph{not} remove \texttt{document\_members} or share links automatically (no trigger in schema).
+
+\subsection{\texttt{DELETE /v1/documents/\{id\}/members/\{userId\}}}
+
+\textbf{Auth:} JWT; acting user must be document owner.
+
+\textbf{Reads (in order):}
+\begin{enumerate}[noitemsep]
+  \item \sql{SELECT COUNT(*)::int FROM documents WHERE id = ?}
+  \item \sql{SELECT COUNT(*)::int FROM documents WHERE id = ? AND owner_id = ? AND deleted_at IS NULL} (\texttt{isOwner})
+  \item \sql{SELECT owner_id FROM documents WHERE id = ? AND deleted_at IS NULL}
+  \item \sql{SELECT role::text FROM document_members WHERE doc_id = ? AND user_id = ?}
+  \item If role is \texttt{owner}: \sql{SELECT COUNT(*)::int FROM document_members WHERE doc_id = ? AND role = 'owner'}
+\end{enumerate}
+
+\textbf{Writes:} \sql{DELETE FROM document_members WHERE doc_id = ? AND user_id = ?}
+
+\textbf{Transaction:} \texttt{@Transactional} --- all steps one transaction.
+
+\textbf{Logic:} Cannot remove row if \texttt{memberUserId} is the \texttt{documents.owner\_id} (sole owner protection), or if last owner in \texttt{document\_members} when role is \texttt{owner}.
+
+\subsection{\texttt{POST /v1/documents/\{id\}/share-links}}
+
+\textbf{Auth:} JWT; only \texttt{documents.owner\_id} may create links.
+
+\textbf{Reads:} \sql{isOwner} then possibly \sql{exists} (same queries as above) for 403/404.
+
+\textbf{Writes:} \sql{INSERT INTO document_share_links (doc_id, token_hash, role, expires_at, created_by, allowed_email) VALUES (?, ?, CAST(? AS doc_role), ?, ?, ?) RETURNING id, role::text, expires_at, allowed_email}. Raw token returned only in HTTP response, not stored.
+
+\textbf{Transaction:} \texttt{@Transactional}. Unique on \texttt{token\_hash} could theoretically collide (extremely rare); insert would fail.
+
+\subsection{\texttt{GET /v1/shared/documents/\{docId\}?token=...}}
+
+\textbf{Auth:} none for path; optional \texttt{Authorization: Bearer} to resolve inviter email for \texttt{allowed\_email} links.
+
+\textbf{Reads:}
+\begin{itemize}[noitemsep]
+  \item If Bearer present: JWT parse (no DB) then \sql{SELECT id, email, display_name FROM users WHERE id = ?} for email.
+  \item \sql{SELECT d.id, d.title, d.created_at, d.updated_at, dsl.role::text AS share_role, dsl.allowed_email FROM document_share_links dsl JOIN documents d ON d.id = dsl.doc_id WHERE dsl.doc_id = ? AND dsl.token_hash = ? AND (dsl.expires_at IS NULL OR dsl.expires_at > now()) AND d.deleted_at IS NULL LIMIT 1} with \texttt{token\_hash = SHA-256(hex)} of raw token.
+\end{itemize}
+
+\textbf{Writes:} none.
+
+\textbf{Transaction:} \texttt{@Transactional} on service method; typically read-only statements, autocommit per statement unless Spring optimizes (read-only transaction possible).
+
+\section{Tables not touched by Spring APIs in this codebase}
+
+The following exist in Postgres but have \textbf{no} Spring \texttt{JdbcTemplate} usage in the listed controllers: \texttt{document\_audit\_log}, \texttt{document\_revision\_index} (PRD names; not in V1--V3 migrations). \texttt{document\_members} is only used in \texttt{removeMemberOrThrow}, not on document create.
+
+\section{Collaboration server (Node) --- PostgreSQL}
+
+Implemented in \texttt{collab-server/server.mjs}. Not invoked by Spring; uses same \texttt{DATABASE\_URL}.
+
+\subsection{Yjs persistence}
+
+\begin{itemize}[noitemsep]
+  \item \textbf{Debounced flush:} \sql{INSERT INTO yjs_updates (doc_id, update_data) VALUES (\$1::uuid, \$2)} --- \texttt{user\_id} column not populated by this insert.
+  \item \textbf{Load state:} \sql{SELECT snapshot FROM yjs_document_state WHERE doc_id = \$1}; then \sql{SELECT update_data FROM yjs_updates WHERE doc_id = \$1 ORDER BY id ASC}.
+  \item \textbf{Snapshot (room idle / writeState):} \texttt{BEGIN}; \sql{INSERT ... ON CONFLICT (doc_id) DO UPDATE SET snapshot = EXCLUDED.snapshot, snapshot_at = now(), doc_version = yjs_document_state.doc_version + 1}; \sql{DELETE FROM yjs_updates WHERE doc_id = \$1}; \texttt{COMMIT}. Preceding optional read: \sql{SELECT octet_length(snapshot) ...} for safety check.
+\end{itemize}
+
+\subsection{WebSocket authorization (reads only)}
+
+\begin{itemize}[noitemsep]
+  \item \sql{SELECT email FROM users WHERE id = \$1::uuid}
+  \item \sql{SELECT 1 FROM documents d WHERE d.id = \$1 AND d.deleted_at IS NULL AND (d.owner_id = \$2 OR EXISTS (SELECT 1 FROM document_members dm WHERE dm.doc_id = d.id AND dm.user_id = \$2))}
+  \item Share token: \sql{SELECT dsl.role, dsl.allowed_email FROM document_share_links dsl JOIN documents d ...} (same filters as Spring shared GET); email match for restricted links in application code.
+\end{itemize}
+
+\section{Summary matrix}
+
+\begin{longtable}{@{}p{3.2cm}p{2cm}p{3.8cm}p{4.5cm}@{}}
+\toprule
+\textbf{Endpoint} & \textbf{TX} & \textbf{Primary reads} & \textbf{Primary writes} \\
+\midrule
+\endhead
+\texttt{GET /health} & No & --- & --- \\
+\texttt{GET /v1/auth/me} & No & \texttt{users} & --- \\
+\texttt{POST /v1/auth/register} & Partial & \texttt{users} (count) & \texttt{users} (insert) \\
+\texttt{POST /v1/auth/login} & No & \texttt{users} & --- \\
+\texttt{GET /v1/documents} & No & \texttt{documents} & --- \\
+\texttt{POST /v1/documents} & Yes & \texttt{users} (count) & \texttt{documents} (insert) \\
+\texttt{GET /v1/documents/\{id\}} & No & \texttt{documents} & --- \\
+\texttt{GET .../content-versions} & No & \texttt{documents}, \texttt{yjs\_updates} & --- \\
+\texttt{PATCH /v1/documents/\{id\}} & Yes & --- & \texttt{documents} (update) \\
+\texttt{DELETE /v1/documents/\{id\}} & Yes & \texttt{documents} (exists) & \texttt{documents} (soft delete) \\
+\texttt{DELETE .../members/\{userId\}} & Yes & \texttt{documents}, \texttt{document\_members} & \texttt{document\_members} (delete) \\
+\texttt{POST .../share-links} & Yes & \texttt{documents} & \texttt{document\_share\_links} (insert) \\
+\texttt{GET /v1/shared/documents/\{docId\}} & Yes* & \texttt{users}?, \texttt{documents}, \texttt{document\_share\_links} & --- \\
+\bottomrule
+\end{longtable}
+
+{\small *Service method is \texttt{@Transactional}; operations are reads.}
+
+\end{document}

@@ -1,0 +1,12 @@
+node_modules
+dist
+frontend/node_modules
+frontend/dist
+backend/target
+backend/.classpath
+backend/.project
+backend/.settings
+.env
+.env.local
+*.log
+.DS_Store
